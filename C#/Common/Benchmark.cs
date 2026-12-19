@@ -3,10 +3,16 @@
 //#define DISABLE_FOG
 //#define VIRTUAL_ON
 
+// CS2X is defined by the cs2x compiler itself and by nothing else: it is not defined here.
+// Under it is the code for what CS2X does not have (lambdas, Span<T>, Parallel.For);
+// without it this file is the original.
+
 using System;
 using System.Runtime.CompilerServices;
 using System.Threading;
+#if !CS2X
 using System.Threading.Tasks;
+#endif
 
 #if NUM32
 using Num = System.Single;
@@ -597,8 +603,24 @@ namespace SimpleRayBench
 			}
 			else
 			{
+				#if CS2X
+				// no lambda and no Parallel.For: this thread and workerCount - 1 more each run one worker
+				void RenderWorker()
+				{
+					RenderFrames(renderMovie, objs, lights, ambient, ref nextFrame);
+				}
+				var threads = new Thread[workerCount - 1];
+				for (int t = 0; t != threads.Length; ++t)
+				{
+					threads[t] = new Thread(RenderWorker);
+					threads[t].Start();
+				}
+				RenderWorker();
+				for (int t = 0; t != threads.Length; ++t) threads[t].Join();
+				#else
 				var options = new ParallelOptions { MaxDegreeOfParallelism = workerCount };
 				Parallel.For(0, workerCount, options, _ => RenderFrames(renderMovie, objs, lights, ambient, ref nextFrame));
+				#endif
 			}
 			return renderMovie;
 		}
@@ -646,9 +668,17 @@ namespace SimpleRayBench
 				Num oy = f * .75f;
 				for (int y = 0; y < height; ++y)
 				{
+					#if CS2X
+					int rowStart = y * width;
+					#else
 					var row = colors.AsSpan(y * width, width);
+					#endif
 					Num yNorm = y / heightRange;
+					#if CS2X
+					for (int x = 0; x < width; ++x)
+					#else
 					for (int x = 0; x < row.Length; ++x)
+					#endif
 					{
 						Num xNorm = x / widthRange;
 						Vec3 rayDirection = new Vec3(xNorm - .5f, yNorm - .5f, -1).Normalize();
@@ -663,7 +693,11 @@ namespace SimpleRayBench
 						Trace(rayOrigin, rayDirection, ref light, maxBounceCount, randomVec, objs, lights, ambient);
 
 						// write result
+						#if CS2X
+						colors[rowStart + x] = light;
+						#else
 						row[x] = light;
+						#endif
 					}
 				}
 			}
