@@ -4,15 +4,13 @@
 //#define VIRTUAL_ON
 
 // CS2X is defined by the cs2x compiler itself and by nothing else: it is not defined here.
-// Under it is the code for what CS2X does not have (lambdas, Span<T>, Parallel.For);
+// Under it is the code for what CS2X does not have (Span<T>);
 // without it this file is the original.
 
 using System;
 using System.Runtime.CompilerServices;
 using System.Threading;
-#if !CS2X
 using System.Threading.Tasks;
-#endif
 
 #if NUM32
 using Num = System.Single;
@@ -603,24 +601,13 @@ namespace SimpleRayBench
 			}
 			else
 			{
-				#if CS2X
-				// no lambda and no Parallel.For: this thread and workerCount - 1 more each run one worker
-				void RenderWorker()
+				// a local function, not a lambda: CS2X has no lambdas, and .NET takes either
+				void RenderWorker(int worker)
 				{
 					RenderFrames(renderMovie, objs, lights, ambient, ref nextFrame);
 				}
-				var threads = new Thread[workerCount - 1];
-				for (int t = 0; t != threads.Length; ++t)
-				{
-					threads[t] = new Thread(RenderWorker);
-					threads[t].Start();
-				}
-				RenderWorker();
-				for (int t = 0; t != threads.Length; ++t) threads[t].Join();
-				#else
 				var options = new ParallelOptions { MaxDegreeOfParallelism = workerCount };
-				Parallel.For(0, workerCount, options, _ => RenderFrames(renderMovie, objs, lights, ambient, ref nextFrame));
-				#endif
+				Parallel.For(0, workerCount, options, RenderWorker);
 			}
 			return renderMovie;
 		}
