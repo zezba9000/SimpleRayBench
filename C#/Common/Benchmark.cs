@@ -3,14 +3,20 @@
 //#define DISABLE_FOG
 //#define VIRTUAL_ON
 
-// CS2X is defined by the cs2x compiler itself and by nothing else: it is not defined here.
-// Under it is the code for what CS2X does not have (Span<T>);
-// without it this file is the original.
+// Only the full CS2X project has Vector128. Micro keeps the scalar path.
+#if NUM32 && !DISABLE_FOG && (CS2X_VECTOR128 || (NET8_0_OR_GREATER && !CS2X))
+#define FOG_SIMD
+#endif
 
 using System;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
+
+#if FOG_SIMD
+using System.Runtime.Intrinsics;
+using Num4 = System.Runtime.Intrinsics.Vector128<float>;
+#endif
 
 #if NUM32
 using Num = System.Single;
@@ -309,6 +315,52 @@ namespace SimpleRayBench
 		}
 	}
 	
+	#if FOG_SIMD
+	// Each lane holds one sample along the fog ray.
+	struct Vec3x4
+	{
+		public Num4 x, y, z;
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static Num4 Create(Num a, Num b, Num c, Num d)
+		{
+			#if CS2X_VECTOR128
+			return Vector128.Create(a).WithElement(1, b).WithElement(2, c).WithElement(3, d);
+			#else
+			return Vector128.Create(a, b, c, d);
+			#endif
+		}
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public Vec3x4(Vec3 a, Vec3 b, Vec3 c, Vec3 d)
+		{
+			x = Create(a.x, b.x, c.x, d.x);
+			y = Create(a.y, b.y, c.y, d.y);
+			z = Create(a.z, b.z, c.z, d.z);
+		}
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public Vec3x4(Vec3 v)
+		{
+			x = Vector128.Create(v.x);
+			y = Vector128.Create(v.y);
+			z = Vector128.Create(v.z);
+		}
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public static Vec3x4 operator -(Vec3x4 p1, Vec3x4 p2)
+		{
+			return new Vec3x4 { x = p1.x - p2.x, y = p1.y - p2.y, z = p1.z - p2.z };
+		}
+
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public readonly Num4 Dot(Vec3x4 v)
+		{
+			return (x * v.x) + (y * v.y) + (z * v.z);
+		}
+	}
+	#endif
+
 	struct Mat3
 	{
 		public Vec3 x, y, z;
@@ -463,6 +515,36 @@ namespace SimpleRayBench
 			}
 			return false;
 		}
+
+		#if FOG_SIMD
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		public readonly Num4 BlocksLight(Vec3x4 point, Vec3x4 direction, Num4 a)
+		{
+			switch (type)
+			{
+				case ObjType.Sphere:
+					var d = point - new Vec3x4(center);
+					var b = d.Dot(direction);
+					var c = d.Dot(d) - Vector128.Create(radiusSquared);
+					var disc = b * b - a * c;
+					var hit = Vector128.LessThan(b, Num4.Zero) & Vector128.GreaterThanOrEqual(disc, Num4.Zero);
+					if (hit == Num4.Zero) return Num4.Zero;
+
+					// Mask misses before taking the square root.
+					var numerator = -b - Vector128.Sqrt(disc & hit);
+					return hit & Vector128.LessThanOrEqual(Vector128.Abs(numerator), a);
+				case ObjType.Plane:
+					var n = new Vec3x4(normal);
+					var denom = n.Dot(direction);
+					var facing = Vector128.LessThan(denom, Num4.Zero) & Vector128.GreaterThan(denom * denom, a * (parallelThreshold * parallelThreshold));
+					if (facing == Num4.Zero) return Num4.Zero;
+
+					var offset = (new Vec3x4(center) - point).Dot(n);
+					return facing & Vector128.LessThanOrEqual(offset, Num4.Zero) & Vector128.GreaterThanOrEqual(offset, denom);
+			}
+			return Num4.Zero;
+		}
+		#endif
 	}
 
 	public class RawImage
@@ -758,6 +840,29 @@ namespace SimpleRayBench
 		}
 
 		#if !DISABLE_FOG
+		#if FOG_SIMD
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
+		static Num4 FogSamples(Vec3x4 point, Vec3 lightPosition, Obj[] objs)
+		{
+			var direction = new Vec3x4(lightPosition) - point;
+			var a = direction.Dot(direction);
+			var shadow = Num4.Zero;
+			for (int o = 0; o < objs.Length; ++o)
+			{
+				shadow |= objs[o].BlocksLight(point, direction, a);
+				#if CS2X_VECTOR128
+				if (~shadow == Num4.Zero) return Num4.Zero;
+				#else
+				if (shadow.ExtractMostSignificantBits() == 15) return Num4.Zero;
+				#endif
+			}
+
+			var value = Vector128.Sqrt(a) + Num4.One;
+			var squared = value * value;
+			return (Num4.One / (squared * squared)) & ~shadow;
+		}
+		#endif
+
 		[MethodImpl(MethodImplOptions.AggressiveOptimization)]
 		static void GatherFog(Vec3 rayOrigin, Vec3 rayDirection, ref Color light, Vec3 randomVec, Obj[] objs, PointLight[] lights, int steps)
 		{
@@ -768,7 +873,26 @@ namespace SimpleRayBench
 				Num fogBrightness = 0;
 				ref readonly var pointLight = ref lights[l];
 				var lightPosition = pointLight.position + (randomVec * pointLight.radius);
-				for (int i = 0; i < steps; ++i)
+				int i = 0;
+				#if FOG_SIMD
+				// Preserve the scalar order of position updates and brightness additions.
+				if (Vector128.IsHardwareAccelerated)
+				{
+					for (; i + 4 <= steps; i += 4)
+					{
+						var p1 = fogPos + fogStep;
+						var p2 = p1 + fogStep;
+						var p3 = p2 + fogStep;
+						fogPos = p3 + fogStep;
+						var samples = FogSamples(new Vec3x4(p1, p2, p3, fogPos), lightPosition, objs);
+						fogBrightness += samples[0];
+						fogBrightness += samples[1];
+						fogBrightness += samples[2];
+						fogBrightness += samples[3];
+					}
+				}
+				#endif
+				for (; i < steps; ++i)
 				{
 					fogPos += fogStep;
 					Vec3 direction = lightPosition - fogPos;

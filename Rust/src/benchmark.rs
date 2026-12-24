@@ -7,6 +7,11 @@ use std::thread;
 
 // Change to f64 for NUM64
 pub type Num = f32;
+trait SimdNum { type Vector; }
+impl SimdNum for f32 { type Vector = wide::f32x4; }
+impl SimdNum for f64 { type Vector = wide::f64x4; }
+type Num4 = <Num as SimdNum>::Vector;
+
 pub const DISABLE_FOG: bool = false;
 
 pub struct RandomUtil
@@ -163,6 +168,51 @@ pub struct Vec3
     pub x: Num,
     pub y: Num,
     pub z: Num,
+}
+
+// Each lane holds one sample along the fog ray.
+#[derive(Copy, Clone)]
+struct Vec3x4
+{
+    x: Num4,
+    y: Num4,
+    z: Num4,
+}
+
+impl Vec3x4
+{
+    #[inline(always)]
+    fn new(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> Self
+    {
+        Self {
+            x: Num4::from_array([a.x, b.x, c.x, d.x]),
+            y: Num4::from_array([a.y, b.y, c.y, d.y]),
+            z: Num4::from_array([a.z, b.z, c.z, d.z]),
+        }
+    }
+
+    #[inline(always)]
+    fn splat(v: Vec3) -> Self
+    {
+        Self { x: Num4::splat(v.x), y: Num4::splat(v.y), z: Num4::splat(v.z) }
+    }
+
+    #[inline(always)]
+    fn dot(self, v: Self) -> Num4
+    {
+        self.x * v.x + self.y * v.y + self.z * v.z
+    }
+}
+
+impl Sub for Vec3x4
+{
+    type Output = Self;
+
+    #[inline(always)]
+    fn sub(self, v: Self) -> Self
+    {
+        Self { x: self.x - v.x, y: self.y - v.y, z: self.z - v.z }
+    }
 }
 
 impl Vec3
@@ -858,6 +908,48 @@ impl Scene
         }
     }
 
+    #[inline(always)]
+    fn fog_samples(&self, point: Vec3x4, light_position: Vec3) -> Num4
+    {
+        let direction = Vec3x4::splat(light_position) - point;
+        let a = direction.dot(direction);
+        let mut shadow = Num4::ZERO;
+        for obj in &self.objects
+        {
+            match &obj.obj_type
+            {
+                ObjType::Sphere(sphere) =>
+                {
+                    let d = point - Vec3x4::splat(sphere.center);
+                    let b = d.dot(direction);
+                    let c = d.dot(d) - sphere.radius_squared;
+                    let disc = b * b - a * c;
+                    let hit = b.simd_lt(0.0) & disc.simd_ge(0.0);
+                    if hit.none() { continue; }
+
+                    // Mask misses before taking the square root.
+                    let numerator = -b - (disc & hit).sqrt();
+                    shadow |= hit & numerator.abs().simd_le(a);
+                }
+                ObjType::Plane(plane) =>
+                {
+                    let normal = Vec3x4::splat(plane.normal);
+                    let denom = normal.dot(direction);
+                    let facing = denom.simd_lt(0.0) & (denom * denom).simd_gt(a * (Plane::PARALLEL_THRESHOLD * Plane::PARALLEL_THRESHOLD));
+                    if facing.none() { continue; }
+
+                    let offset = (Vec3x4::splat(plane.center) - point).dot(normal);
+                    shadow |= facing & offset.simd_le(0.0) & offset.simd_ge(denom);
+                }
+            }
+            if shadow.all() { return Num4::ZERO; }
+        }
+
+        let value = a.sqrt() + 1.0;
+        let squared = value * value;
+        (Num4::ONE / (squared * squared)) & !shadow
+    }
+
     fn gather_fog(&self, ray: &Ray, light: &mut Color, random_vec: &Vec3, steps: i32)
     {
         let mut fog_pos = ray.origin;
@@ -866,7 +958,17 @@ impl Scene
         {
             let mut fog_brightness: Num = 0.0;
             let light_position = point_light.position + (*random_vec * point_light.radius);
-            for _ in 0..steps
+            // Preserve the scalar order of position updates and brightness additions.
+            for _ in 0..steps / 4
+            {
+                let p1 = fog_pos + fog_step;
+                let p2 = p1 + fog_step;
+                let p3 = p2 + fog_step;
+                fog_pos = p3 + fog_step;
+                let samples = self.fog_samples(Vec3x4::new(p1, p2, p3, fog_pos), light_position);
+                for sample in samples.to_array() { fog_brightness += sample; }
+            }
+            for _ in 0..steps % 4
             {
                 fog_pos += fog_step;
                 let light_ray = Ray::new(fog_pos, light_position - fog_pos);

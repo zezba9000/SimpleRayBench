@@ -7,6 +7,7 @@
     <Nullable>disable</Nullable>
     <Platforms>AnyCPU;ARM32;ARM64;x64;x86</Platforms>
     <AllowUnsafeBlocks>False</AllowUnsafeBlocks>
+    <DefineConstants>$(DefineConstants);CS2X_VECTOR128;</DefineConstants>
     <NoStdLib>true</NoStdLib>
     <DisableImplicitFrameworkReferences>true</DisableImplicitFrameworkReferences>
   </PropertyGroup>
@@ -20,6 +21,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <CS2XNativeHeader Include="BenchmarkFP.h" />
     <Compile Include="..\..\Common\Benchmark.cs" Link="Benchmark.cs" />
     <Compile Include="..\..\Common\Benchmark_Main.cs" Link="Benchmark_Main.cs" />
     <Compile Include="..\..\Common\Utils.cs" Link="Utils.cs" />

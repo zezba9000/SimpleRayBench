@@ -11,6 +11,9 @@
 #endif
 
 #include "LangUtils.h"
+#if defined(NUM32) && !DISABLE_FOG
+#include "../../Common/FogSimd.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #ifndef _WIN32
@@ -716,6 +719,40 @@ Num Benchmark_LightFalloff(Num lightDis)
 }
 
 #if !DISABLE_FOG
+#ifdef FOG_SIMD
+static inline
+Num Benchmark_AddFogSamples(Num brightness, Vec3x4 point, Vec3 lightPosition)
+{
+	Vec3x4 direction = Vec3x4_Sub(Vec3x4_Splat(lightPosition.x, lightPosition.y, lightPosition.z), point);
+	Num4 a = Vec3x4_Dot(direction, direction);
+	Mask4 shadow = {0};
+	for (int o = 0; o != objectCount; ++o)
+	{
+		const Obj* obj = benchmark.objects[o];
+		switch (obj->type)
+		{
+			case ObjType_Sphere:
+			{
+				const Sphere* sphere = (const Sphere*)obj;
+				Vec3 c = sphere->center;
+				shadow = Mask4_Or(shadow, Fog_SphereShadow(point, direction, a, Vec3x4_Splat(c.x, c.y, c.z), sphere->radiusSquared));
+				break;
+			}
+			case ObjType_Plane:
+			{
+				const Plane* plane = (const Plane*)obj;
+				Vec3 c = plane->center;
+				Vec3 n = plane->normal;
+				shadow = Mask4_Or(shadow, Fog_PlaneShadow(point, direction, a, Vec3x4_Splat(c.x, c.y, c.z), Vec3x4_Splat(n.x, n.y, n.z), planeParallelThreshold));
+				break;
+			}
+		}
+		if (Mask4_All(shadow)) return brightness;
+	}
+	return Fog_AddBrightness(brightness, a, shadow);
+}
+#endif
+
 static inline
 void Benchmark_GatherFog(const Ray* ray, Color* light, const Vec3* randomVec, int steps, const PointLight* pointLights)
 {
@@ -726,7 +763,25 @@ void Benchmark_GatherFog(const Ray* ray, Color* light, const Vec3* randomVec, in
 		Num fogBrightness = 0;
 		const PointLight* pointLight = &pointLights[l];
 		Vec3 lightPosition = Vec3_Add(pointLight->position, Vec3_Mul2(*randomVec, pointLight->radius));
-		for (int i = 0; i != steps; ++i)
+		int i = 0;
+		#ifdef FOG_SIMD
+		for (; i + 4 <= steps; i += 4)
+		{
+			// Keep the original sequence of additions for each sample position.
+			Vec3 p1 = Vec3_Add(fogPos, fogStep);
+			Vec3 p2 = Vec3_Add(p1, fogStep);
+			Vec3 p3 = Vec3_Add(p2, fogStep);
+			fogPos = Vec3_Add(p3, fogStep);
+			Vec3x4 point =
+			{
+				Num4_Set(p1.x, p2.x, p3.x, fogPos.x),
+				Num4_Set(p1.y, p2.y, p3.y, fogPos.y),
+				Num4_Set(p1.z, p2.z, p3.z, fogPos.z)
+			};
+			fogBrightness = Benchmark_AddFogSamples(fogBrightness, point, lightPosition);
+		}
+		#endif
+		for (; i < steps; ++i)
 		{
 			fogPos = Vec3_Add(fogPos, fogStep);
 			Num lightDis;

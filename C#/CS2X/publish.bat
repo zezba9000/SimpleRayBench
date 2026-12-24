@@ -1,1 +1,1 @@
-D:\Dev\Reign\CS2X\CS2X.CLI\bin\Release\net10.0\publish\cs2x.exe CS2X.slnx -c clang --llvm-jit
+D:\Dev\Reign\CS2X\CS2X.CLI\bin\Release\net10.0\publish\cs2x.exe CS2X.slnx -c clang --llvm-jit --simd-level x86-64-v1

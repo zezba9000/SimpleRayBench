@@ -12,6 +12,10 @@
 //#define DISABLE_FOG
 //#define VIRTUAL_ON
 
+#if defined(NUM32) && !DISABLE_FOG
+#include "../../Common/FogSimd.h"
+#endif
+
 #if defined(NUM32)
 #define Num float
 #define MATH MathF
@@ -362,9 +366,15 @@ namespace SimpleRayBench
 		#ifdef VIRTUAL_ON
 		virtual bool Hit(const Ray& ray, HitInfo& info) const = 0;
 		virtual bool BlocksLight(const Ray& ray, Num a) const = 0;
+		#ifdef FOG_SIMD
+		virtual Mask4 BlocksLight(const Vec3x4& point, const Vec3x4& direction, Num4 a) const = 0;
+		#endif
 		#else
 		bool Hit(const Ray& ray, HitInfo& info) const;
 		bool BlocksLight(const Ray& ray, Num a) const;
+		#ifdef FOG_SIMD
+		Mask4 BlocksLight(const Vec3x4& point, const Vec3x4& direction, Num4 a) const;
+		#endif
 		#endif
 	};
 
@@ -402,6 +412,17 @@ namespace SimpleRayBench
 			// The hit parameter is numerator / a.
 			return ray.HitSphereNumerator(center, radius, a, numerator) && MATH::Abs(numerator) <= a;
 		}
+
+		#ifdef FOG_SIMD
+		#ifdef VIRTUAL_ON
+		Mask4 BlocksLight(const Vec3x4& point, const Vec3x4& direction, Num4 a) const override
+		#else
+		Mask4 BlocksLight(const Vec3x4& point, const Vec3x4& direction, Num4 a) const
+		#endif
+		{
+			return Fog_SphereShadow(point, direction, a, Vec3x4_Splat(center.x, center.y, center.z), radius * radius);
+		}
+		#endif
 	};
 
 	class Plane final : public Obj
@@ -454,6 +475,19 @@ namespace SimpleRayBench
 			Num offset = (center - ray.origin).Dot(normal);
 			return offset <= 0 && offset >= denom;
 		}
+
+		#ifdef FOG_SIMD
+		#ifdef VIRTUAL_ON
+		Mask4 BlocksLight(const Vec3x4& point, const Vec3x4& direction, Num4 a) const override
+		#else
+		Mask4 BlocksLight(const Vec3x4& point, const Vec3x4& direction, Num4 a) const
+		#endif
+		{
+			auto c = Vec3x4_Splat(center.x, center.y, center.z);
+			auto n = Vec3x4_Splat(normal.x, normal.y, normal.z);
+			return Fog_PlaneShadow(point, direction, a, c, n, parallelThreshold);
+		}
+		#endif
 	};
 
 	#ifndef VIRTUAL_ON
@@ -480,6 +514,19 @@ namespace SimpleRayBench
 		}
 		return false;
 	}
+
+	#ifdef FOG_SIMD
+	inline
+	Mask4 Obj::BlocksLight(const Vec3x4& point, const Vec3x4& direction, Num4 a) const
+	{
+		switch (type)
+		{
+			case ObjType_Sphere: return static_cast<const Sphere*>(this)->BlocksLight(point, direction, a);
+			case ObjType_Plane: return static_cast<const Plane*>(this)->BlocksLight(point, direction, a);
+		}
+		return Mask4{};
+	}
+	#endif
 	#endif
 
 	class RawImage
@@ -710,6 +757,21 @@ namespace SimpleRayBench
 		}
 
 		#if !DISABLE_FOG
+		#ifdef FOG_SIMD
+		static Num AddFogSamples(Num brightness, Vec3x4 point, const Vec3& lightPosition)
+		{
+			auto direction = Vec3x4_Sub(Vec3x4_Splat(lightPosition.x, lightPosition.y, lightPosition.z), point);
+			auto a = Vec3x4_Dot(direction, direction);
+			Mask4 shadow = {};
+			for (auto obj : objects)
+			{
+				shadow = Mask4_Or(shadow, obj->BlocksLight(point, direction, a));
+				if (Mask4_All(shadow)) return brightness;
+			}
+			return Fog_AddBrightness(brightness, a, shadow);
+		}
+		#endif
+
 		static void GatherFog(const Ray& ray, Color& light, const Vec3& randomVec, int steps, const PointLight* pointLights)
 		{
 			auto fogStep = ray.direction * volumeFogStep;
@@ -719,7 +781,25 @@ namespace SimpleRayBench
 				Num fogBrightness = 0;
 				const auto& pointLight = pointLights[l];
 				auto lightPosition = pointLight.position + (randomVec * pointLight.radius);
-				for (int i = 0; i != steps; ++i)
+				int i = 0;
+				#ifdef FOG_SIMD
+				for (; i + 4 <= steps; i += 4)
+				{
+					// Keep the original sequence of additions for each sample position.
+					auto p1 = fogPos + fogStep;
+					auto p2 = p1 + fogStep;
+					auto p3 = p2 + fogStep;
+					fogPos = p3 + fogStep;
+					Vec3x4 point =
+					{
+						Num4_Set(p1.x, p2.x, p3.x, fogPos.x),
+						Num4_Set(p1.y, p2.y, p3.y, fogPos.y),
+						Num4_Set(p1.z, p2.z, p3.z, fogPos.z)
+					};
+					fogBrightness = AddFogSamples(fogBrightness, point, lightPosition);
+				}
+				#endif
+				for (; i < steps; ++i)
 				{
 					fogPos += fogStep;
 					Num lightDis;
