@@ -22,6 +22,9 @@ Rust/target/
 *.opensdf
 *.pidb
 *.userprefs
+*.vsconfig
+*.sln
+*.slnx
 
 # System Files
 *.DS_Store
