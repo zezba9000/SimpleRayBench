@@ -1,1 +1,1 @@
-dotnet publish CoreCLR.slnx --os win -a x86 -c release --self-contained true -p:PublishAot=true
+D:\Dev\Reign\CS2X\CS2X.CLI\bin\Release\net10.0\publish\cs2x.exe CS2X.slnx -c clang --llvm-jit
