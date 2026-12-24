@@ -432,13 +432,13 @@ namespace SimpleRayBench
 
 	struct Obj
 	{
-		const Num parallelThreshold = .0001f;
+		internal const Num parallelThreshold = .0001f;
 
 		public ObjType type;
 		public Material material;
 		public Vec3 center;
 		public Vec3 normal;
-		private Num radiusSquared;
+		internal Num radiusSquared;
 
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public static Obj CreatePlane(Vec3 center, Vec3 normal, Material material)
@@ -515,36 +515,6 @@ namespace SimpleRayBench
 			}
 			return false;
 		}
-
-		#if FOG_SIMD
-		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public readonly Num4 BlocksLight(Vec3x4 point, Vec3x4 direction, Num4 a)
-		{
-			switch (type)
-			{
-				case ObjType.Sphere:
-					var d = point - new Vec3x4(center);
-					var b = d.Dot(direction);
-					var c = d.Dot(d) - Vector128.Create(radiusSquared);
-					var disc = b * b - a * c;
-					var hit = Vector128.LessThan(b, Num4.Zero) & Vector128.GreaterThanOrEqual(disc, Num4.Zero);
-					if (hit == Num4.Zero) return Num4.Zero;
-
-					// Mask misses before taking the square root.
-					var numerator = -b - Vector128.Sqrt(disc & hit);
-					return hit & Vector128.LessThanOrEqual(Vector128.Abs(numerator), a);
-				case ObjType.Plane:
-					var n = new Vec3x4(normal);
-					var denom = n.Dot(direction);
-					var facing = Vector128.LessThan(denom, Num4.Zero) & Vector128.GreaterThan(denom * denom, a * (parallelThreshold * parallelThreshold));
-					if (facing == Num4.Zero) return Num4.Zero;
-
-					var offset = (new Vec3x4(center) - point).Dot(n);
-					return facing & Vector128.LessThanOrEqual(offset, Num4.Zero) & Vector128.GreaterThanOrEqual(offset, denom);
-			}
-			return Num4.Zero;
-		}
-		#endif
 	}
 
 	public class RawImage
@@ -849,7 +819,33 @@ namespace SimpleRayBench
 			var shadow = Num4.Zero;
 			for (int o = 0; o < objs.Length; ++o)
 			{
-				shadow |= objs[o].BlocksLight(point, direction, a);
+				// If all four samples miss, the shadow mask hasn't changed.
+				ref readonly var obj = ref objs[o];
+				switch (obj.type)
+				{
+					case ObjType.Sphere:
+						var d = point - new Vec3x4(obj.center);
+						var b = d.Dot(direction);
+						var c = d.Dot(d) - Vector128.Create(obj.radiusSquared);
+						var disc = b * b - a * c;
+						var hit = Vector128.LessThan(b, Num4.Zero) & Vector128.GreaterThanOrEqual(disc, Num4.Zero);
+						if (hit == Num4.Zero) continue;
+
+						// Mask misses before taking the square root.
+						var numerator = -b - Vector128.Sqrt(disc & hit);
+						shadow |= hit & Vector128.LessThanOrEqual(Vector128.Abs(numerator), a);
+						break;
+					case ObjType.Plane:
+						var n = new Vec3x4(obj.normal);
+						var denom = n.Dot(direction);
+						var facing = Vector128.LessThan(denom, Num4.Zero) & Vector128.GreaterThan(denom * denom, a * (Obj.parallelThreshold * Obj.parallelThreshold));
+						if (facing == Num4.Zero) continue;
+
+						var offset = (new Vec3x4(obj.center) - point).Dot(n);
+						shadow |= facing & Vector128.LessThanOrEqual(offset, Num4.Zero) & Vector128.GreaterThanOrEqual(offset, denom);
+						break;
+				}
+
 				#if CS2X_VECTOR128
 				if (~shadow == Num4.Zero) return Num4.Zero;
 				#else
