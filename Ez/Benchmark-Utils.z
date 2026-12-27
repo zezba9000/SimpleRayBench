@@ -1,0 +1,40 @@
+# Converts the image to 8 bit colors, top row first.
+func convertRawImageSDR(image RawImage, data List<Byte>)
+{
+	data.clear()
+	data.reserve(Count::(image.width * image.height * 3))
+	for y = Int.countBack(0, image.height - 1)
+	{
+		for x = Int.countTo(image.width)
+		{
+			var color = image.colors[Count::(x + (y * image.width))] * 255.0
+			data.add(Byte::color.r.clamp(0.0, 255.0))
+			data.add(Byte::color.g.clamp(0.0, 255.0))
+			data.add(Byte::color.b.clamp(0.0, 255.0))
+		}
+	}
+}
+
+func writeFramePPM(file C.IO.File*, width Int, height Int, data List<Byte>)
+{
+	# PPM P6 binary header.
+	C.IO.fprintf(file, "P6\n%d %d\n255\n", width, height)
+
+	# RGB pixel data.
+	C.IO.fwrite(data.items, 1, data.count, file)
+}
+
+func saveMoviePPM(filename Text, frames Tasks<Frame>)
+{
+	var file = C.IO.fopen(filename, "wb")
+	if file == nil { fatal "The movie file cannot be written." }
+
+	var data = List<Byte>()
+	for frame = frames.each()
+	{
+		convertRawImageSDR(frame.image, data)
+		writeFramePPM(file, frame.image.width, frame.image.height, data)
+	}
+
+	C.IO.fclose(file)
+}

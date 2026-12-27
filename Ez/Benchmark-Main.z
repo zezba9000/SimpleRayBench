@@ -1,0 +1,27 @@
+# The time of the wall clock, in seconds.
+func seconds() Number
+{
+	var now C.Time.TimeSpec
+	C.Time.timespecGet(now, C.Time.timeUTC)
+	var whole Number = now.seconds
+	var part Number = now.nanoseconds
+	return whole + (part / 1000000000.0)
+}
+
+init main()
+{
+	def size = 512              # Image size.
+	def frameCount = 200
+
+	IO.printf("Thread Count: %d\n", Int::workers())
+
+	var start = seconds()
+
+	var frames = Tasks<Frame>()
+	for i = Int.countTo(frameCount) { frames.add(Frame(i, size, size)) }
+	frames.await()
+
+	IO.printf("Render Time: %fs\n", seconds() - start)
+
+	saveMoviePPM("image.ppm", frames)
+}

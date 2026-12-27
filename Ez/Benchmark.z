@@ -1,0 +1,496 @@
+# Simple ray tracing benchmark: the Ez version, written after the Rust one.
+# Each frame of the movie is a task. The worker threads of the program render them, each one frame at a time.
+using Ez.Math
+using Ez.Threads
+
+def disableFog = false
+
+def maxBounceCount = 10             # How many ray bounces are allowed.
+def roughnessMul Num = 1.0          # Force tween material value.
+
+def maxVolumeFogSteps = 62          # How far the shadow volume is tested (250 / 4).
+def volumeFogStep Num = 0.04        # How little the shadow volume testing step is (0.01 * 4).
+def fogDensity Num = 0.4            # How dense the fog is.
+def fogFalloff Num = 1.0
+
+def parallelThreshold Num = 0.0001
+
+struct RandomUtil
+{
+	var me.offsetX Num
+	var me.offsetY Num
+
+	# Each frame has its own random sequence, whichever thread renders it.
+	init(frame Int)
+	{
+		me.offsetX = frame * 0.5
+		me.offsetY = frame * 0.75
+	}
+
+	func me.nextValue(u Num, v Num) Num
+	{
+		def randoValueX Num = 12.9898
+		def randoValueY Num = 78.233
+		def randoValueZ Num = 43758.543123
+
+		var x = u + me.offsetX
+		var y = v + me.offsetY
+		me.offsetX += 0.5
+		me.offsetY += 0.75
+
+		var result = (x * randoValueX) + (y * randoValueY)
+		result = result.sin() * randoValueZ
+		return result - result.floor()
+	}
+}
+
+struct Color
+{
+	var me.r|g|b Num
+
+	init()
+	{
+		me.r = 0.0
+		me.g = 0.0
+		me.b = 0.0
+	}
+
+	init(r Num, g Num, b Num)
+	{
+		me.r = r
+		me.g = g
+		me.b = b
+	}
+
+	func me + (c Color) { me.r += c.r  me.g += c.g  me.b += c.b }
+	func me - (c Color) { me.r -= c.r  me.g -= c.g  me.b -= c.b }
+	func me * (c Color) { me.r *= c.r  me.g *= c.g  me.b *= c.b }
+	func me * (n Num) { me.r *= n  me.g *= n  me.b *= n }
+	func me / (n Num) { me.r /= n  me.g /= n  me.b /= n }
+
+	func me.lerp(to Color, t Num) Color
+	{
+		return me + ((to - me) * t)
+	}
+}
+
+struct HitInfo
+{
+	var me.point Vec3
+	var me.normal Vec3
+}
+
+struct Ray
+{
+	var me.origin Vec3
+	var me.direction Vec3
+
+	init(origin Vec3, direction Vec3)
+	{
+		me.origin = origin
+		me.direction = direction
+	}
+
+	# The hit parameter of a sphere is this value divided by `a`. Fails when the ray misses the sphere.
+	func me.hitSphereNumerator(center Vec3, radiusSquared Num, a Num) Num
+	{
+		var d = me.origin - center
+		var b = d.dot(me.direction)
+		if b >= 0.0 { fail }
+
+		var c = d.dot() - radiusSquared
+		var disc = b * b - a * c
+		if disc < 0.0 { fail }
+
+		return -b - disc.sqrt()
+	}
+
+	# Where the ray hits a sphere. Fails when it misses.
+	func me.hitSphere(center Vec3, radiusSquared Num, a Num) HitInfo
+	{
+		var numerator = me.hitSphereNumerator(center, radiusSquared, a) !? fail
+
+		var t = numerator * (1.0 / a)
+		var info HitInfo
+		info.point = me.origin + (me.direction * t)
+		info.normal = (info.point - center).normal()
+		return info
+	}
+}
+
+struct Material
+{
+	var me.color Color
+	var me.roughness Num
+	var me.reflectiveness Num
+	var me.metalic Num
+
+	init(color Color, roughness Num, reflectiveness Num, metalic Num)
+	{
+		me.color = color
+		me.roughness = roughness
+		me.reflectiveness = reflectiveness
+		me.metalic = metalic
+	}
+}
+
+enum ObjKind
+{
+	plane
+	sphere
+}
+
+struct Obj
+{
+	var me.kind ObjKind
+	var me.center Vec3
+	var me.normal Vec3              # Of a plane.
+	var me.radiusSquared Num        # Of a sphere.
+	var me.material Material
+
+	init plane(center Vec3, normal Vec3, material Material)
+	{
+		me.kind = ObjKind.plane
+		me.center = center
+		me.normal = normal.normal()
+		me.radiusSquared = 0.0
+		me.material = material
+	}
+
+	init sphere(center Vec3, radius Num, material Material)
+	{
+		me.kind = ObjKind.sphere
+		me.center = center
+		me.normal = Vec3()
+		me.radiusSquared = radius * radius
+		me.material = material
+	}
+
+	# Where the ray hits the object. Fails when it misses.
+	func me.hit(ref ray Ray, a Num) HitInfo
+	{
+		if me.kind == ObjKind.sphere
+		{
+			return ray.hitSphere(me.center, me.radiusSquared, a) !? fail
+		}
+
+		var denom = me.normal.dot(ray.direction)
+		if denom >= -parallelThreshold { fail }
+
+		var t = (me.center - ray.origin).dot(me.normal) / denom
+		if t < 0.0 { fail }
+
+		var info HitInfo
+		info.point = ray.origin + (ray.direction * t)
+		info.normal = me.normal
+		return info
+	}
+
+	# Whether the object is between the origin of the ray and its end: a ray parameter of 1 is the light.
+	func me.blocksLight(ref ray Ray, a Num) Bool
+	{
+		if me.kind == ObjKind.sphere
+		{
+			# The hit parameter is numerator / a.
+			var numerator = ray.hitSphereNumerator(me.center, me.radiusSquared, a) !? return false
+			return numerator.abs() <= a
+		}
+
+		var denom = me.normal.dot(ray.direction)
+		if denom >= 0.0 or denom * denom <= a * (parallelThreshold * parallelThreshold) { return false }
+
+		var offset = (me.center - ray.origin).dot(me.normal)
+		return offset <= 0.0 and offset >= denom
+	}
+}
+
+struct Camera
+{
+	var me.position Vec3
+	var me.forward Vec3
+	var me.up Vec3
+	var me.matrix Mat3
+
+	init(position Vec3, forward Vec3, up Vec3)
+	{
+		me.position = position
+		me.forward = forward.normal()
+		me.up = up.normal()
+		me.matrix = Mat3()
+	}
+
+	func me.update()
+	{
+		var f = -me.forward
+		var r = me.up.cross(f)
+		var u = f.cross(r)
+
+		me.matrix.x = r.normal()
+		me.matrix.y = u.normal()
+		me.matrix.z = f.normal()
+	}
+}
+
+struct PointLight
+{
+	var me.position Vec3
+	var me.radius Num
+	var me.color Color
+	var me.rotPos Vec3
+	var me.rotSpeed Num
+
+	init(position Vec3, radius Num, color Color, rotSpeed Num)
+	{
+		me.position = position
+		me.radius = radius
+		me.color = color
+		me.rotPos = position
+		me.rotSpeed = rotSpeed
+	}
+}
+
+func fresnelSchlickZero(rayDirection Vec3, normal Vec3) Num
+{
+	var value = 1.0 - (-rayDirection).dot(normal).max(0.0)
+	var squared = value * value
+	return squared * squared * value
+}
+
+func lightFalloff(lightDis Num) Num
+{
+	var value = lightDis + 1.0
+	var squared = value * value
+	return squared * squared
+}
+
+# One frame of the movie: its pixels, from the bottom row up.
+piece RawImage
+{
+	var me.width Int
+	var me.height Int
+	var me.colors List<Color>
+
+	init(width Int, height Int)
+	{
+		me.width = width
+		me.height = height
+		me.colors = List<Color>(Count::(width * height))
+	}
+}
+
+object Scene
+{
+	var me.camera Camera
+	var me.objects List<Obj>
+	var me.ambientLight Color
+	var me.pointLights List<PointLight>
+	var me.fogColor Color
+
+	init()
+	{
+		me.camera = Camera(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, -1.0), Vec3(0.0, 1.0, 0.0))
+
+		me.objects = List<Obj>(5)
+		me.objects.add(Obj.plane(Vec3(0.0, -0.4, 0.0), Vec3(0.0, 1.0, 0.0), Material(Color(0.3, 0.3, 0.3), 0.03 * roughnessMul, 1.0, 0.0)))
+		me.objects.add(Obj.sphere(Vec3(0.0, 0.0, -2.0), 0.33, Material(Color(1.0, 0.0, 0.0), 0.0 * roughnessMul, 0.25, 0.0)))
+		me.objects.add(Obj.sphere(Vec3(-0.25, 0.5, -1.5), 0.25, Material(Color(0.0, 1.0, 0.0), 0.0 * roughnessMul, 1.0, 1.0)))
+		me.objects.add(Obj.sphere(Vec3(1.0, -0.75, -2.0), 1.0, Material(Color(0.0, 0.0, 1.0), 0.0 * roughnessMul, 1.0, 1.0)))
+		me.objects.add(Obj.sphere(Vec3(0.2, 0.25, -1.5), 0.1, Material(Color(1.0, 1.0, 0.0), 0.0 * roughnessMul, 1.0, 0.5)))
+
+		me.ambientLight = Color(0.05, 0.05, 0.05)
+		me.pointLights = List<PointLight>(1)
+		me.pointLights.add(PointLight(Vec3(0.1, 0.75, -2.0), 0.01, Color(1.0, 1.0, 1.0) * 10.0, 1.0))
+		me.fogColor = Color(0.25, 0.25, 0.25)
+	}
+
+	func me.updateMovieObjects(frame Int)
+	{
+		var rot Num = frame * 0.1
+		for pointLight = me.pointLights.each()
+		{
+			var r = rot * pointLight.rotSpeed
+			pointLight.position = pointLight.rotPos + (Vec3(r.cos(), r.sin() * 4.0, r.sin() * 3.0) * 0.1)
+			pointLight.color = Color(r.cos().abs() * 10.0, r.sin().abs() * 10.0, ((r * 0.33).cos() * 10.0).abs())
+		}
+
+		var c = -rot * 0.25
+		var center = Vec3(0.0, 0.0, -2.0)
+		me.camera.position = center + (Vec3(c.sin(), c.sin() * 0.1, -c.cos()) * 2.0)
+		me.camera.forward = (center - me.camera.position).normal()
+		me.camera.update()
+	}
+
+	func me.renderFrame(frame Int, image RawImage)
+	{
+		IO.printf("Frame:%d rendering\n", frame)
+		me.updateMovieObjects(frame)
+
+		if image.width <= 0 or image.height <= 0 { return }
+
+		var widthRange Num = image.width - 1
+		var heightRange Num = image.height - 1
+		var ray = Ray(me.camera.position, Vec3())
+		var random = RandomUtil(frame)
+
+		for y = Int.countTo(image.height)
+		{
+			var v = y / heightRange
+			for x = Int.countTo(image.width)
+			{
+				var u = x / widthRange
+				ray.direction = me.camera.matrix.transform(Vec3(u - 0.5, v - 0.5, -1.0).normal())
+
+				var randomVal = random.nextValue(u, v) - 0.5
+				var randomVec = Vec3(randomVal)
+
+				var light = Color()
+				me.trace(ray, light, maxBounceCount, randomVec)
+				image.colors.add(light)
+			}
+		}
+	}
+
+	func me.trace(ref ray Ray, ref light Color, maxBounce Int, ref randomVec Vec3)
+	{
+		# Find the closest object.
+		ref closestObject Obj? = nil
+		var closestDis Num = C.Floats.flt_max
+		var closestInfo = HitInfo()
+		var a = ray.direction.dot()
+
+		for obj = me.objects.each()
+		{
+			var info = obj.hit(ray, a) !? continue
+			var dis = (ray.origin - info.point).length()
+			if dis < closestDis
+			{
+				closestDis = dis
+				closestObject = obj
+				closestInfo = info
+			}
+		}
+
+		# Hit a point light orb.
+		for pointLight = me.pointLights.each()
+		{
+			var radiusSquared = pointLight.radius * pointLight.radius
+			var numerator = ray.hitSphereNumerator(pointLight.position, radiusSquared, a) !? continue
+			var t = numerator * (1.0 / a)
+			var point = ray.origin + (ray.direction * t)
+			if (ray.origin - point).length() < closestDis
+			{
+				light[] = pointLight.color
+				return
+			}
+		}
+
+		# Process lighting.
+		if closestObject != nil
+		{
+			if maxBounce <= 0 { return }
+
+			var material = closestObject.material
+
+			# Diffuse surface normal.
+			var reflectedInfo = closestInfo
+			reflectedInfo.normal = closestInfo.normal + ((randomVec * material.roughness) / (closestDis + 1.0))
+
+			var reflectedRay = ray
+			reflectedRay.direction = ray.direction.reflect(reflectedInfo.normal.normal())
+			reflectedRay.origin = closestInfo.point - (reflectedRay.direction * 0.0001) # Move a little off the surface to correct for floating point errors.
+
+			me.gatherLight(material.color, reflectedInfo, light, randomVec)
+
+			# Trace from this reflected path.
+			var reflectedLight = Color()
+			me.trace(reflectedRay, reflectedLight, maxBounce - 1, randomVec)
+
+			# Material (reflection).
+			var fresnel = 1.0 - fresnelSchlickZero(ray.direction, closestInfo.normal)
+			light[] += reflectedLight.lerp(reflectedLight * material.color, material.metalic * fresnel) * material.reflectiveness
+		}
+
+		# Volume fog tracing, taking shadows into account.
+		if !disableFog
+		{
+			var steps = maxVolumeFogSteps
+			if closestObject != nil { steps = Int::(closestDis / volumeFogStep).min(maxVolumeFogSteps) }
+			me.gatherFog(ray, light, randomVec, steps)
+		}
+	}
+
+	func me.gatherFog(ref ray Ray, ref light Color, ref randomVec Vec3, steps Int)
+	{
+		var fogPos = ray.origin
+		var fogStep = ray.direction * volumeFogStep
+		for pointLight = me.pointLights.each()
+		{
+			var fogBrightness Num = 0.0
+			var lightPosition = pointLight.position + (randomVec * pointLight.radius)
+			for i = Int.countTo(steps)
+			{
+				fogPos += fogStep
+				var lightRay = Ray(fogPos, lightPosition - fogPos)
+				var distanceSquared = lightRay.direction.dot()
+				if !me.isInShadow(lightRay, distanceSquared)
+				{
+					fogBrightness += 1.0 / lightFalloff(distanceSquared.sqrt())
+				}
+			}
+			light[] += pointLight.color * fogBrightness * volumeFogStep * 0.1
+		}
+	}
+
+	func me.gatherLight(objColor Color, ref info HitInfo, ref light Color, ref randomVec Vec3)
+	{
+		# Ambient.
+		light[] += objColor * me.ambientLight
+
+		# Point.
+		for pointLight = me.pointLights.each()
+		{
+			var lightPosition = pointLight.position + (randomVec * pointLight.radius)
+			var lightRay = Ray(info.point, lightPosition - info.point)
+			var distanceSquared = lightRay.direction.dot()
+			if !me.isInShadow(lightRay, distanceSquared)
+			{
+				var lightDis = distanceSquared.sqrt()
+				var d = info.normal.dot(lightRay.direction / lightDis).max(0.0)
+				d /= lightFalloff(lightDis)
+				light[] += objColor * pointLight.color * d
+			}
+		}
+	}
+
+	# A ray parameter of 1 is the light position.
+	func me.isInShadow(ref ray Ray, distanceSquared Num) Bool
+	{
+		for obj = me.objects.each()
+		{
+			if obj.blocksLight(ray, distanceSquared) { return true }
+		}
+		return false
+	}
+}
+
+# A frame as a task: the index of the frame goes in, and its image comes out.
+object Frame
+{
+	var me.index Int
+	var me.image RawImage
+
+	init(index Int, width Int, height Int)
+	{
+		me.index = index
+		me.image = RawImage(width, height)
+	}
+
+	impl as Task
+	{
+		func me.run()
+		{
+			var scene = Scene()
+			scene.renderFrame(me.index, me.image)
+		}
+	}
+}
