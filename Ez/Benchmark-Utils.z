@@ -1,5 +1,5 @@
 # Converts the image to 8 bit colors, top row first.
-func convertRawImageSDR(image RawImage, data List<Byte>)
+func convertRawImageSDR(image Image, data List<Byte>)
 {
 	data.clear()
 	data.reserve(Count::(image.width * image.height * 3))

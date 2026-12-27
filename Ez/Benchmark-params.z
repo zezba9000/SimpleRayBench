@@ -1,0 +1,146 @@
+# The tracing functions with the ray, the light and the random vector as three `ref` parameters: `-use Params`.
+
+impl Scene
+{
+	func me.renderFrame(frame Int, image Image)
+	{
+		IO.printf("Frame:%d rendering\n", frame)
+		me.updateMovieObjects(frame)
+
+		if image.width <= 0 or image.height <= 0 { return }
+
+		var widthRange Num = image.width - 1
+		var heightRange Num = image.height - 1
+		var ray = Ray(me.camera.position, Vec3())
+		var random = RandomUtil(frame)
+
+		for y = Int.countTo(image.height)
+		{
+			var v = y / heightRange
+			for x = Int.countTo(image.width)
+			{
+				var u = x / widthRange
+				ray.direction = me.camera.matrix.transform(Vec3(u - 0.5, v - 0.5, -1.0).normal())
+
+				var randomVal = random.nextValue(u, v) - 0.5
+				var randomVec = Vec3(randomVal)
+
+				var light = Color()
+				me.trace(ray, light, maxBounceCount, randomVec)
+				image.colors.add(light)
+			}
+		}
+	}
+
+	func me.trace(ref ray Ray, ref light Color, maxBounce Int, ref randomVec Vec3)
+	{
+		# Find the closest object.
+		ref closestObject Obj? = nil
+		var closestDis Num = C.Floats.flt_max
+		var closestInfo = HitInfo()
+		var a = ray.direction.dot()
+
+		for obj = me.objects.each()
+		{
+			var info = obj.hit(ray, a) !? continue
+			var dis = (ray.origin - info.point).length()
+			if dis < closestDis
+			{
+				closestDis = dis
+				closestObject = obj
+				closestInfo = info
+			}
+		}
+
+		# Hit a point light orb.
+		for pointLight = me.pointLights.each()
+		{
+			var radiusSquared = pointLight.radius * pointLight.radius
+			var numerator = ray.hitSphereNumerator(pointLight.position, radiusSquared, a) !? continue
+			var t = numerator * (1.0 / a)
+			var point = ray.origin + (ray.direction * t)
+			if (ray.origin - point).length() < closestDis
+			{
+				light[] = pointLight.color
+				return
+			}
+		}
+
+		# Process lighting.
+		if closestObject != nil
+		{
+			if maxBounce <= 0 { return }
+
+			ref material = closestObject.material
+
+			# Diffuse surface normal.
+			var reflectedInfo = closestInfo
+			reflectedInfo.normal = closestInfo.normal + ((randomVec * material.roughness) / (closestDis + 1.0))
+
+			var reflectedRay = ray
+			reflectedRay.direction = ray.direction.reflect(reflectedInfo.normal.normal())
+			reflectedRay.origin = closestInfo.point - (reflectedRay.direction * 0.0001) # Move a little off the surface to correct for floating point errors.
+
+			me.gatherLight(material.color, reflectedInfo, light, randomVec)
+
+			# Trace from this reflected path.
+			var reflectedLight = Color()
+			me.trace(reflectedRay, reflectedLight, maxBounce - 1, randomVec)
+
+			# Material (reflection).
+			var fresnel = 1.0 - fresnelSchlickZero(ray.direction, closestInfo.normal)
+			light[] += reflectedLight.lerp(reflectedLight * material.color, material.metalic * fresnel) * material.reflectiveness
+		}
+
+		# Volume fog tracing, taking shadows into account.
+		if !disableFog
+		{
+			var steps = maxVolumeFogSteps
+			if closestObject != nil { steps = Int::(closestDis / volumeFogStep).min(maxVolumeFogSteps) }
+			me.gatherFog(ray, light, randomVec, steps)
+		}
+	}
+
+	func me.gatherFog(ref ray Ray, ref light Color, ref randomVec Vec3, steps Int)
+	{
+		var fogPos = ray.origin
+		var fogStep = ray.direction * volumeFogStep
+		for pointLight = me.pointLights.each()
+		{
+			var fogBrightness Num = 0.0
+			var lightPosition = pointLight.position + (randomVec * pointLight.radius)
+			for i = Int.countTo(steps)
+			{
+				fogPos += fogStep
+				var lightRay = Ray(fogPos, lightPosition - fogPos)
+				var distanceSquared = lightRay.direction.dot()
+				if !me.isInShadow(lightRay, distanceSquared)
+				{
+					fogBrightness += 1.0 / lightFalloff(distanceSquared.sqrt())
+				}
+			}
+			light[] += pointLight.color * fogBrightness * volumeFogStep * 0.1
+		}
+	}
+
+	func me.gatherLight(objColor Color, ref info HitInfo, ref light Color, ref randomVec Vec3)
+	{
+		# Ambient.
+		light[] += objColor * me.ambientLight
+
+		# Point.
+		for pointLight = me.pointLights.each()
+		{
+			var lightPosition = pointLight.position + (randomVec * pointLight.radius)
+			var lightRay = Ray(info.point, lightPosition - info.point)
+			var distanceSquared = lightRay.direction.dot()
+			if !me.isInShadow(lightRay, distanceSquared)
+			{
+				var lightDis = distanceSquared.sqrt()
+				var d = info.normal.dot(lightRay.direction / lightDis).max(0.0)
+				d /= lightFalloff(lightDis)
+				light[] += objColor * pointLight.color * d
+			}
+		}
+	}
+}
