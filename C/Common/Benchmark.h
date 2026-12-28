@@ -732,7 +732,7 @@ void Benchmark_GatherFog(const Ray* ray, Color* light, const Vec3* randomVec, in
 			Num lightDis;
 			if (!Benchmark_IsInShadow(lightPosition, fogPos, &lightDis, NULL)) fogBrightness += 1 / Benchmark_LightFalloff(lightDis);
 		}
-		*light = Color_Add(*light, Color_Mul2(pointLight->color, fogBrightness * volumeFogStep * .1f));
+		*light = Color_Add(*light, Color_Mul2(Color_Mul2(Color_Mul2(pointLight->color, fogBrightness), volumeFogStep), .1f));
 	}
 }
 #endif
